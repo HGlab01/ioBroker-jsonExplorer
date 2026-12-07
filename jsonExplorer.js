@@ -9,15 +9,31 @@ let stateExpire = {},
 let adapter; //adapter-object initialized by init(); other functions do not need adapter-object in their signatur
 
 /**
+ * Optional behaviour switches, set via the third parameter of init().
+ * All defaults reproduce the behaviour of previous versions.
+ */
+const DEFAULT_OPTIONS = {
+    // true = write a parent object (device/channel/folder) only if it is new or its type/name changed.
+    cacheParentObjects: false,
+};
+let options = { ...DEFAULT_OPTIONS };
+let createdParents = new Map(); // parentId -> { type, name }; only filled if options.cacheParentObjects is true
+
+/**
  * @param {object} adapterOrigin Adapter-Class (normally "this")
  * @param {object} stateAttribute check README
+ * @param {object} [userOptions] Optional behaviour switches. Without them the behaviour is unchanged.
+ * @param {boolean} [userOptions.cacheParentObjects=false] If true, parent objects (device/channel/folder) are only
+ *   written if they are new or their type/name changed, instead of on every traverseJson() call.
  */
-function init(adapterOrigin, stateAttribute) {
+function init(adapterOrigin, stateAttribute, userOptions = {}) {
     readWarnMessages();
     adapter = adapterOrigin;
     adapter.createdStatesDetails = {};
     stateAttr = stateAttribute;
     adapter.subscribedStates = new Set();
+    options = { ...DEFAULT_OPTIONS, ...userOptions };
+    createdParents = new Map();
 }
 
 /**
@@ -62,11 +78,18 @@ async function traverseJson(
             }
 
             const objectType = getObjectType(level);
-            await adapter.setObjectAsync(parent, {
-                type: objectType,
-                common: { name: parentName },
-                native: {},
-            });
+            // With cacheParentObjects only write the parent if it is new or its type/name changed.
+            const cached = options.cacheParentObjects ? createdParents.get(parent) : undefined;
+            if (!cached || cached.type !== objectType || cached.name !== parentName) {
+                await adapter.setObjectAsync(parent, {
+                    type: objectType,
+                    common: { name: parentName },
+                    native: {},
+                });
+                if (options.cacheParentObjects) {
+                    createdParents.set(parent, { type: objectType, name: parentName });
+                }
+            }
             level++;
         }
 
@@ -560,6 +583,10 @@ async function setLastStartTime() {
 async function deleteEverything(devicename) {
     if (adapter.supportsFeature && adapter.supportsFeature('ADAPTER_DEL_OBJECT_RECURSIVE')) {
         await adapter.delObjectAsync(devicename, { recursive: true });
+        // Forget deleted parents, otherwise they would not be recreated while cacheParentObjects is active.
+        for (const key of createdParents.keys()) {
+            if (key === devicename || key.startsWith(`${devicename}.`)) createdParents.delete(key);
+        }
     }
 }
 
