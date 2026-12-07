@@ -35,8 +35,9 @@ let lastWrittenValues = new Map(); // objName -> last written value; only filled
  *   Do not combine with checkExpire().
  */
 function init(adapterOrigin, stateAttribute, userOptions = {}) {
-    readWarnMessages();
+    // adapter must be set before readWarnMessages(), which logs via adapter.log in case of an error
     adapter = adapterOrigin;
+    readWarnMessages();
     adapter.createdStatesDetails = {};
     stateAttr = stateAttribute;
     adapter.subscribedStates = new Set();
