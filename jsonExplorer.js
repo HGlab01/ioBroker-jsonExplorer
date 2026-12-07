@@ -15,9 +15,14 @@ let adapter; //adapter-object initialized by init(); other functions do not need
 const DEFAULT_OPTIONS = {
     // true = write a parent object (device/channel/folder) only if it is new or its type/name changed.
     cacheParentObjects: false,
+    // true = do not write a state again if its value is unchanged since the last write by this library.
+    // Writable states and the state 'online' are always written. Not compatible with checkExpire(), because
+    // unchanged states keep an old timestamp and would be treated as expired.
+    writeOnlyChanges: false,
 };
 let options = { ...DEFAULT_OPTIONS };
 let createdParents = new Map(); // parentId -> { type, name }; only filled if options.cacheParentObjects is true
+let lastWrittenValues = new Map(); // objName -> last written value; only filled if options.writeOnlyChanges is true
 
 /**
  * @param {object} adapterOrigin Adapter-Class (normally "this")
@@ -25,6 +30,9 @@ let createdParents = new Map(); // parentId -> { type, name }; only filled if op
  * @param {object} [userOptions] Optional behaviour switches. Without them the behaviour is unchanged.
  * @param {boolean} [userOptions.cacheParentObjects=false] If true, parent objects (device/channel/folder) are only
  *   written if they are new or their type/name changed, instead of on every traverseJson() call.
+ * @param {boolean} [userOptions.writeOnlyChanges=false] If true, a state is only written if its value differs from
+ *   the last value written by this library. Writable states and 'online' are always written.
+ *   Do not combine with checkExpire().
  */
 function init(adapterOrigin, stateAttribute, userOptions = {}) {
     readWarnMessages();
@@ -34,6 +42,7 @@ function init(adapterOrigin, stateAttribute, userOptions = {}) {
     adapter.subscribedStates = new Set();
     options = { ...DEFAULT_OPTIONS, ...userOptions };
     createdParents = new Map();
+    lastWrittenValues = new Map();
 }
 
 /**
@@ -431,8 +440,20 @@ async function stateSetCreate(objName, name, value, validateAttribute = true) {
                 }
             }
 
-            adapter.log.silly(`Setting state "${objName}" to "${modifiedValue}"`);
-            await adapter.setStateAsync(objName, { val: modifiedValue, ack: true });
+            // With writeOnlyChanges skip unchanged values. Writable states (ack=false commands must always be
+            // confirmed) and 'online' (its timestamp is the reference for checkExpire) are always written.
+            const mustWrite =
+                !options.writeOnlyChanges ||
+                common.write ||
+                name === 'online' ||
+                lastWrittenValues.get(objName) !== modifiedValue;
+            if (mustWrite) {
+                adapter.log.silly(`Setting state "${objName}" to "${modifiedValue}"`);
+                await adapter.setStateAsync(objName, { val: modifiedValue, ack: true });
+                if (options.writeOnlyChanges) lastWrittenValues.set(objName, modifiedValue);
+            } else {
+                adapter.log.silly(`State "${objName}" unchanged, not written`);
+            }
         }
 
         // If the state is 'online', set a timer to mark it as offline if not updated.
@@ -446,6 +467,7 @@ async function stateSetCreate(objName, name, value, validateAttribute = true) {
             const expireTime = adapter.executioninterval * 1000 + 5000;
             stateExpire[objName] = setTimeout(async () => {
                 await adapter.setStateAsync(objName, { val: false, ack: true });
+                lastWrittenValues.delete(objName);
                 adapter.log.info(`Online state for '${objName}' expired.`);
             }, expireTime);
             adapter.log.silly(`Expire timer set for state '${objName}' in ${expireTime / 1000} seconds.`);
@@ -533,6 +555,11 @@ function sendSentry(mObject, mType = 'error', missingAttribute = null) {
 async function checkExpire(searchpattern) {
     try {
         adapter.log.debug('checkExpire() searchpattern is ' + searchpattern);
+        if (options.writeOnlyChanges) {
+            adapter.log.warn(
+                'checkExpire() is used together with option writeOnlyChanges: unchanged states keep an old timestamp and will be set to null.',
+            );
+        }
 
         const onlineState = await adapter.getStateAsync('online');
 
@@ -549,6 +576,7 @@ async function checkExpire(searchpattern) {
                 adapter.log.silly(`${idS}: ${state.ts} | ${onlineTs} | ${onlineTs - state.ts}`);
                 if (onlineTs > state.ts) {
                     await adapter.setStateAsync(idS, null, true);
+                    forgetWrittenValue(idS);
                     adapter.log.debug(`checkExpire() sets state ${idS} to null`);
                 }
             }
@@ -587,6 +615,9 @@ async function deleteEverything(devicename) {
         for (const key of createdParents.keys()) {
             if (key === devicename || key.startsWith(`${devicename}.`)) createdParents.delete(key);
         }
+        for (const key of lastWrittenValues.keys()) {
+            if (key === devicename || key.startsWith(`${devicename}.`)) lastWrittenValues.delete(key);
+        }
     }
 }
 
@@ -601,8 +632,19 @@ async function deleteObjectsWithNull(statePath) {
         if (state && state.val == null) {
             adapter.log.debug(`State "${idS}" will be deleted`);
             await adapter.delObjectAsync(idS);
+            forgetWrittenValue(idS);
         }
     }
+}
+
+/**
+ * Removes a state from the last-written-values cache, so the next value is written again.
+ * @param {string} id state id, with or without adapter namespace (getStatesAsync() returns it with namespace)
+ */
+function forgetWrittenValue(id) {
+    lastWrittenValues.delete(id);
+    const prefix = `${adapter.namespace}.`;
+    if (adapter.namespace && id.startsWith(prefix)) lastWrittenValues.delete(id.slice(prefix.length));
 }
 
 /**
